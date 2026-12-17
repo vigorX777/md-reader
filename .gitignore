@@ -1,0 +1,11 @@
+# secrets
+token.env
+# runtime
+cache/
+*.log
+tunnel.pid
+# binaries (re-downloadable)
+cloudflared
+cf.tgz
+.DS_Store
+__pycache__/
