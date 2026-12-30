@@ -6,6 +6,8 @@ import http.cookiejar
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,13 +16,169 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
 
+import reader
 import server
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.source = self.base / "source"
+        self.folder = self.source / "项目 A"
+        self.folder.mkdir(parents=True)
+        self.registry = self.source / "_Reader" / "projects.txt"
+        self.document = self.folder / "报告 #1.md"
+        self.document.write_text("# 测试报告\n\n第一版", encoding="utf-8")
+        self.relative = self.document.relative_to(self.source).as_posix()
+        self.url = reader.document_url(self.relative)
+        settings = patch.multiple(reader, ROOT=self.source, REGISTRY=self.registry)
+        settings.start()
+        self.addCleanup(settings.stop)
+        login = patch.object(server, "TOKEN", os.urandom(16).hex())
+        login.start()
+        self.addCleanup(login.stop)
+
+    def cli(self, *args: str, ok: bool = True) -> str:
+        result = subprocess.run(
+            [sys.executable, "-B", reader.__file__, *args], cwd=self.folder,
+            env={"PATH": os.environ["PATH"], "HOME": str(self.base), "RCLONE_CONFIG": os.devnull,
+                 "READER_PROJECT_ROOT": str(self.source), "READER_PROJECTS_FILE": str(self.registry)},
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0 if ok else 2, result.stderr)
+        return result.stdout
+
+    def test_explicit_registration_live_updates_and_revocation(self) -> None:
+        for name in ("AGENTS.md", ".draft.md", "other.docx", "手册.html"):
+            (self.folder / name).write_text("<button>练习</button>", encoding="utf-8")
+        (self.folder / "nested").mkdir()
+        (self.folder / "nested" / "child.md").write_text("child", encoding="utf-8")
+        (self.folder / "link.md").symlink_to(self.document)
+        self.assertIn("2 份", self.cli("register", ".", "--dry-run"))
+        self.assertFalse(self.registry.parent.exists())
+        self.assertEqual(server.projects_page(self.url)[1], 404)
+        self.assertIn(self.url, self.cli("register", self.document.name))
+        self.assertEqual(reader.load_registry(), {self.relative})
+        self.assertIn("变更 0 份", self.cli("register", self.document.name))
+        self.assertEqual(self.registry.stat().st_mode & 0o777, 0o600)
+        self.assertIn(self.url, self.cli("list"))
+        self.assertIn("第一版", server.projects_page(self.url)[0])
+        self.document.write_text("# 第二版", encoding="utf-8")
+        self.assertIn("第二版", server.projects_page(self.url)[0])
+        self.cli("register", ".")
+        self.assertEqual(reader.load_registry(), {self.relative, "项目 A/手册.html"})
+        self.assertIn("项目 A", server.projects_page("/projects")[0])
+        self.assertIn(self.url, server.projects_page(reader.project_url("项目 A"))[0])
+        (self.folder / "新文件.md").write_text("new", encoding="utf-8")
+        self.assertEqual(server.projects_page(reader.document_url("项目 A/新文件.md"))[1], 404)
+        self.cli("unregister", self.document.name)
+        self.assertEqual(server.projects_page(self.url)[1], 404)
+        self.assertEqual(self.document.read_text(encoding="utf-8"), "# 第二版")
+        self.cli("unregister", ".")
+        self.assertEqual(reader.load_registry(), set())
+
+    def test_registration_rejects_untrusted_paths(self) -> None:
+        self.cli("register", "", ok=False)
+        self.cli("register", "..", ok=False)
+        self.cli("register", "../..", ok=False)
+        self.cli("register", ".hidden.md", ok=False)
+        self.cli("register", "other.docx", ok=False)
+        self.cli("register", self.document.name)
+        outside = self.base / "outside.md"
+        outside.write_text("outside", encoding="utf-8")
+        self.document.unlink()
+        self.document.symlink_to(outside)
+        self.cli("register", self.document.name, ok=False)
+        self.assertEqual(server.projects_page(self.url)[1], 404)
+        self.cli("unregister", self.document.name)
+        for path in ("../outside.md", "/tmp/outside.md", "dir/../file.md", ".hidden/file.md", "file.txt"):
+            self.registry.write_text(path, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                reader.load_registry()
+            self.assertEqual(server.projects_page("/projects")[1], 503)
+        self.cli("register", ".", ok=False)
+
+    def test_reader_links_and_knowledge_base_separation(self) -> None:
+        self.cli("register", ".")
+        with patch.dict(os.environ, READER_BASE_URL="https://reader.example.invalid/"):
+            self.assertEqual(reader.display_link(self.url), "https://reader.example.invalid" + self.url)
+        with patch.dict(os.environ, READER_BASE_URL="https://reader.example.invalid/?query"):
+            with self.assertRaises(ValueError):
+                reader.display_link(self.url)
+        with patch.object(server, "ROOTMAP", {"kb": ("知识库", str(self.base / "kb"))}):
+            self.assertEqual(server.manifest()[0], [])
+        self.assertIn("项目文档", server.project_link())
+        self.assertIn("项目文档", server.project_link(mobile=True))
+        self.cli("unregister", ".")
+        self.assertEqual(server.project_link(), "")
+
+    def test_project_login_and_html_isolation(self) -> None:
+        sample = self.folder / "测试.html"
+        sample.write_text("<script>document.title='demo'</script>", encoding="utf-8")
+        self.cli("register", sample.name)
+        route = reader.document_url("项目 A/测试.html")
+        with patch.object(server.Handler, "log_message"), ThreadingHTTPServer(("localhost", 0), server.Handler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                origin = f"http://localhost:{httpd.server_port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                                     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                with self.assertRaises(urllib.error.HTTPError) as login:
+                    opener.open(origin + route)
+                self.assertEqual(login.exception.code, 401)
+                self.assertIn(f"name='next' value='{route}'", login.exception.read().decode())
+                for destination, expected in ((route, route), ("//external.invalid", "/")):
+                    data = urlencode({"k": server.TOKEN, "next": destination}).encode()
+                    with self.assertRaises(urllib.error.HTTPError) as redirect:
+                        opener.open(origin + "/login", data=data)
+                    self.assertEqual(redirect.exception.code, 302)
+                    self.assertEqual(redirect.exception.headers["Location"], expected)
+                with opener.open(origin + route) as response:
+                    html = response.read().decode()
+                    self.assertIn("no-store", response.headers["Cache-Control"])
+                    self.assertIn("sandbox='allow-scripts allow-modals'", html)
+                    self.assertNotIn("allow-same-origin", html)
+                    self.assertNotIn("<script>document.title=", html)
+                    self.assertNotIn(str(self.source), html)
+            finally:
+                httpd.shutdown()
+                thread.join()
+
+    @unittest.skipUnless(shutil.which("rclone"), "本地未安装 rclone")
+    def test_local_mirror_only_pulls_allowlisted_documents(self) -> None:
+        mirror = self.base / "mirror"
+        self.cli("register", self.document.name)
+        (self.folder / "不应同步.md").write_text("other", encoding="utf-8")
+        self.cli("pull", str(self.source), str(mirror))
+        live = mirror / "current"
+        document = live / "files" / self.relative
+        self.assertEqual(document.read_bytes(), self.document.read_bytes())
+        self.assertEqual(list((live / "files").rglob("*.md")), [document])
+        with patch.multiple(reader, ROOT=live / "files", REGISTRY=live / "projects.txt"):
+            self.assertIn("第一版", server.projects_page(self.url)[0])
+            self.document.write_text("updated", encoding="utf-8")
+            self.cli("pull", str(self.source), str(mirror))
+            self.assertIn("updated", server.projects_page(self.url)[0])
+        self.registry.rename(self.registry.with_suffix(".bak"))
+        self.cli("pull", str(self.source), str(mirror), ok=False)
+        self.assertEqual(document.read_text(encoding="utf-8"), "updated")
+        self.registry.with_suffix(".bak").rename(self.registry)
+        self.cli("unregister", ".")
+        self.cli("pull", str(self.source), str(mirror))
+        self.assertFalse(document.exists())
+        self.assertTrue(self.document.exists())
+        self.assertEqual(reader.load_registry(live / "projects.txt"), set())
 
 
 class MdReaderTests(unittest.TestCase):
@@ -31,6 +189,9 @@ class MdReaderTests(unittest.TestCase):
         self.state_file = self.tmp / "state" / "reading-state.json"
         self.thumb_dir = self.tmp / "thumbs"
         self.thumb_dir.mkdir()
+        registry = patch.object(reader, "REGISTRY", self.tmp / "no-projects.txt")
+        registry.start()
+        self.addCleanup(registry.stop)
 
         self._orig_env = {
             "MD_ROOTS": os.environ.get("MD_ROOTS"),

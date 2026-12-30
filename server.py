@@ -36,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse
 
+import reader
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "8787"))
 BIND_ADDR = os.environ.get("BIND_ADDR", "127.0.0.1")
@@ -1987,6 +1989,12 @@ aside.sb{
 
 /* Main Feed Column (Apple Inset Grouped List) */
 .feed-col{min-width:0;max-width:860px;width:100%;margin:0 auto;padding:20px 32px 88px}
+.project-list h1{font-size:1.5rem;letter-spacing:-.02em;overflow-wrap:anywhere}
+.project-list .item-row{align-items:center;text-decoration:none;box-shadow:none;min-height:56px}
+.project-list .item-title{flex:1;overflow-wrap:anywhere}
+.project-list .format{font-size:.75rem;font-weight:600;color:var(--muted)}
+.project-title{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:.9rem}
+#project-frame{display:block;border:0;background:white;width:100%;height:calc(100vh - 52px);height:calc(100dvh - 52px)}
 .filter-bar{
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
   padding-bottom:10px;margin-bottom:6px;font-size:.82rem;
@@ -2362,6 +2370,10 @@ aside.toc-rail{
   .pager{grid-template-columns:1fr}
   .pager .next{text-align:left}
   .lb-nav{width:34px;height:44px;font-size:16px}
+}
+@media(max-width:440px){
+  .mob-bar:has(a){gap:4px}
+  .mob-bar:has(a) .mob-chip{padding:7px 6px}
 }
 """
 
@@ -3523,6 +3535,154 @@ def page_shell(title: str, inner: str) -> str:
     )
 
 
+PROJECT_ROUTE = re.compile(r"/projects(?:/[a-f0-9]{24}){0,2}")
+
+
+def project_link(mobile: bool = False) -> str:
+    try:
+        if not reader.REGISTRY.stat().st_size:
+            return ""
+    except OSError:
+        return ""
+    if mobile:
+        return "<a class='mob-chip' href='/projects'>项目文档</a>"
+    return (
+        "<a class='sb-item' href='/projects'><span class='sb-item-l'>"
+        f"{_ico('folder', 'sb-ico')}<span class='sb-name'>项目文档</span></span></a>"
+    )
+
+
+PROJECT_FRAME_SCRIPT = r"""
+(function(){
+  const frame = document.getElementById('project-frame');
+  const key = 'reader-project:' + location.pathname;
+  let saved = '{}';
+  try { saved = localStorage.getItem(key) || '{}'; } catch {}
+  function initializeDocument(initial) {
+    window.addEventListener('click', function(event) {
+      const anchor = event.target.closest('a[href^="#"]');
+      if(!anchor || event.defaultPrevented) return;
+      event.preventDefault();
+      const hash = anchor.getAttribute('href');
+      if(hash==='#') window.scrollTo(0,0);
+      else if(location.hash===hash) document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
+      else location.hash = hash;
+    });
+    const values = new Map(Object.entries(JSON.parse(initial)));
+    function save() {
+      parent.postMessage(JSON.stringify(Object.fromEntries(values)), '*');
+    }
+    Object.defineProperty(window, 'localStorage', {value:{
+      getItem(name){ return values.get(String(name)) ?? null; },
+      setItem(name,value){ values.set(String(name),String(value)); save(); },
+      removeItem(name){ values.delete(String(name)); save(); },
+      clear(){ values.clear(); save(); },
+      key(index){ return Array.from(values.keys())[index] ?? null; },
+      get length(){ return values.size; }
+    }});
+  }
+  window.addEventListener('message', function(event) {
+    if(event.source!==frame.contentWindow || event.origin!=='null' ||
+       typeof event.data!=='string' || event.data.length>65536) return;
+    try {
+      const values = JSON.parse(event.data);
+      if(values && !Array.isArray(values) && typeof values==='object' &&
+         Object.values(values).every(value=>typeof value==='string')) localStorage.setItem(key,event.data);
+    } catch {}
+  });
+  const seed = JSON.stringify(saved).replace(/</g,'\\u003c');
+  const bootstrap = '<script>(' + initializeDocument.toString() + ')(' + seed + ')<\/script>';
+  frame.srcdoc = frame.dataset.policy + bootstrap + frame.dataset.content;
+  frame.removeAttribute('data-content');
+})();
+"""
+
+
+def project_document(relative: str, content: str) -> str:
+    folder, _, filename = relative.rpartition("/")
+    back = reader.project_url(folder or ".")
+    header = (
+        "<header class='top'><div class='top-inner'>"
+        f"<a class='tb-back' href='{back}'>{_ico('chevron_left')}返回</a>"
+        f"<strong class='project-title'>{esc(filename)}</strong></div></header>"
+    )
+    policy = (
+        "<!DOCTYPE html><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; "
+        "img-src data: blob:; font-src data:; style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+    )
+    frame = f"<iframe id='project-frame' title='{esc(filename)}' referrerpolicy='no-referrer' "
+    if filename.lower().endswith(".md"):
+        _, body = parse_frontmatter(content)
+        article = _md_to_html(body)
+        article = re.sub(r"(<table\b.*?</table>)", r'<div class="table-wrap">\1</div>', article, flags=re.S)
+        source = (
+            f"{policy}<style>{CSS}</style><main class='read-shell'><div class='read-col'>"
+            f"<article class='body art-card'>{article}</article></div></main>"
+        )
+        return header + frame + f"sandbox='' srcdoc='{esc(source)}'></iframe>"
+    policy += (
+        "<style>@media(max-width:640px){:where(html){scroll-padding-top:10vh}"
+        ":where(main,section,article,aside){min-width:0;overflow-wrap:anywhere}"
+        ":where(input,select,textarea){max-width:100%}"
+        "}</style>"
+    )
+    return (
+        header + frame + "sandbox='allow-scripts allow-modals' "
+        f"data-policy='{esc(policy)}' data-content='{esc(content)}'></iframe>"
+        f"<script>{PROJECT_FRAME_SCRIPT}</script>"
+    )
+
+
+def projects_page(route: str) -> tuple[str, int]:
+    missing = read_topbar("/projects", "项目文档") + "<div class='empty-box'>文档未登记、已撤销或暂不可用。</div>"
+    try:
+        files = reader.load_registry()
+    except (OSError, ValueError):
+        return page_shell("登记清单不可用", missing), 503
+    groups: dict[str, list[str]] = {}
+    for relative in sorted(files):
+        group = os.path.dirname(relative) or "."
+        groups.setdefault(group, []).append(relative)
+    rows = []
+    if route == "/projects":
+        title = "项目文档"
+        top = read_topbar()
+        for folder, documents in groups.items():
+            label = os.path.basename(folder) if folder != "." else "根目录"
+            rows.append(
+                f"<a class='item-row' href='{reader.project_url(folder)}'>{_ico('folder')}"
+                f"<span class='item-title'>{esc(label)}</span><span class='format'>{len(documents)} 份</span></a>"
+            )
+    else:
+        group_id = route.split("/")[2]
+        folder = next((name for name in groups if group_id == reader.identifier(name)), None)
+        if folder is None:
+            return page_shell("未找到", missing), 404
+        title = os.path.basename(folder) if folder != "." else "根目录"
+        top = read_topbar("/projects", "项目文档")
+        for relative in groups[folder]:
+            url = reader.document_url(relative)
+            filename = os.path.basename(relative)
+            if url == route:
+                try:
+                    content = reader.read_document(relative)
+                except (OSError, ValueError):
+                    return page_shell("未找到", missing), 404
+                return page_shell(filename, project_document(relative, content)), 200
+            label = "MD" if filename.lower().endswith(".md") else "HTML"
+            rows.append(
+                f"<a class='item-row' href='{url}'>{_ico('doc')}<span class='item-title'>"
+                f"{esc(os.path.splitext(filename)[0])}</span><span class='format'>{label}</span></a>"
+            )
+        if route != reader.project_url(folder):
+            return page_shell("未找到", missing), 404
+    listing = "<div class='feed-list'>" + "".join(rows) + "</div>" if rows else "<div class='empty-box'>尚未登记项目文档。</div>"
+    return page_shell(title, top + f"<main class='feed-col project-list'><h1>{esc(title)}</h1>{listing}</main>"), 200
+
+
 def _render_item_row(
     e: dict[str, Any],
     state_data: dict[str, Any],
@@ -3636,6 +3796,7 @@ def _render_sidebar(facets: dict[str, Any], counts: dict[str, int], flt: dict[st
         + sbtn("unread", "未读", "cnt-unread", counts["unread"], "unread")
         + sbtn("star", "星标", "cnt-star", counts["star"], "star")
         + vbtn("bilingual", "双语译文", "cnt-bilingual", counts["bilingual"], "globe")
+        + project_link()
         + "</div></div>"
     )
 
@@ -3793,7 +3954,8 @@ def home_page(params: dict[str, list[str]]) -> str:
         "<button type='button' class='mob-chip' data-view-btn='inbox'>收件箱</button>"
         "<button type='button' class='mob-chip' data-state-btn='unread'>未读</button>"
         "<button type='button' class='mob-chip' data-state-btn='star'>星标</button>"
-        f"<button type='button' id='mob-filter-btn' class='mob-chip mob-filter-btn'>{_ico('sliders', 'ico-xs')}<span class='mob-flt-lbl'>筛选</span></button>"
+        + project_link(mobile=True)
+        + f"<button type='button' id='mob-filter-btn' class='mob-chip mob-filter-btn'>{_ico('sliders', 'ico-xs')}<span class='mob-flt-lbl'>筛选</span></button>"
         "</div>"
     )
 
@@ -4099,6 +4261,12 @@ LOGIN_FORM = (
     "<button type='submit'>进入阅读器</button></form></div></body></html>"
 )
 
+def login_form(destination: str) -> str:
+    if not PROJECT_ROUTE.fullmatch(destination):
+        return LOGIN_FORM
+    return LOGIN_FORM.replace("</form>", f"<input type='hidden' name='next' value='{destination}'></form>")
+
+
 _login_fails: dict[str, list[float]] = {}
 _login_lock = threading.Lock()
 
@@ -4187,6 +4355,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Robots-Tag", "noindex, nofollow")
+        if PROJECT_ROUTE.fullmatch(urlparse(self.path).path):
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(data)
 
@@ -4242,12 +4414,13 @@ class Handler(BaseHTTPRequestHandler):
             length = min(int(self.headers.get("Content-Length", "0") or "0"), 4096)
             body = self.rfile.read(length).decode("utf-8", errors="ignore")
             form = parse_qs(body)
+            destination = (form.get("next") or [""])[0]
             k = (form.get("k") or [""])[0]
             if self.token_ok(k):
-                self.set_auth_cookie("/")
+                self.set_auth_cookie(destination if PROJECT_ROUTE.fullmatch(destination) else "/")
             else:
                 record_login_fail(ip)
-                self.send_html(LOGIN_FORM.replace("</form>", "<p class='err'>令牌无效，请重新输入。</p></form>"), 401)
+                self.send_html(login_form(destination).replace("</form>", "<p class='err'>令牌无效，请重新输入。</p></form>"), 401)
             return
 
         if u.path in ("/api/sync", "/api/state"):
@@ -4294,7 +4467,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path.startswith("/api/"):
                 self.send_json({"ok": False, "error": "未认证"}, 401)
             else:
-                self.send_html(LOGIN_FORM, 401)
+                self.send_html(login_form(u.path), 401)
             return
         if params.get("k"):
             rest = [(k, v[0]) for k, v in params.items() if k != "k"]
@@ -4304,6 +4477,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/":
                 self.send_html(home_page(params))
+            elif PROJECT_ROUTE.fullmatch(u.path):
+                body, code = projects_page(u.path)
+                self.send_html(body, code)
             elif u.path == "/read":
                 body, code = read_page(params)
                 self.send_html(body, code)

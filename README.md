@@ -1,6 +1,6 @@
 # md-reader
 
-一个面向个人 Markdown 知识库的极简只读网页阅读器（单文件 Python 服务，零前端构建依赖）。采用 Apple Human Interface Guidelines（macOS Split View / Safari Reader）风格设计，支持跨设备同步已读/星标/阅读进度、四层标签检索、双语文章视图切换与随机学习模式。
+一个面向个人 Markdown 知识库和按需登记的项目文档的只读网页阅读器（Python 服务，零前端构建依赖）。采用 Apple Human Interface Guidelines（macOS Split View / Safari Reader）风格设计，支持跨设备同步已读/星标/阅读进度、四层标签检索、双语文章视图切换与随机学习模式。
 
 ## 核心特性
 
@@ -27,6 +27,34 @@
 - 不做通用网盘浏览器或多书架动态挂载；
 - 不做在线编辑、删文或写回云端（内容维护交由上游工具链完成）。
 
+## 按需登记项目文档
+
+在任意项目终端里运行。以下别名仅在当前 shell 生效；也可以用 `python3 ~/Vibecoding/md-reader/reader.py` 代替 `reader`。
+
+```bash
+alias reader='python3 "$HOME/Vibecoding/md-reader/reader.py"'
+reader register . --dry-run       # 预览当前目录，不写清单
+reader register "学习手册.html"    # 只登记这一份，返回文档入口
+reader register .                 # 或登记当前层符合条件的文件，返回项目入口
+reader list                       # 查看所有登记项和直达路径
+reader unregister "学习手册.html"  # 撤销一份，保留原件
+reader unregister .               # 撤销当前层所有登记，不影响子目录
+```
+
+- 不传路径不会默认登记。支持 `.md`、`.html`、`.htm`（单份 ≤ 20 MiB），不递归、不跟随符号链接，不收隐藏路径、受保护目录、`AGENTS.md`、`CLAUDE.md`。目录登记是**当次文件清单**，新建文件需要再次触发。重复登记去重，按相对路径识别；重命名后撤销旧路径、登记新路径。
+- 默认只在本机生效。清单在仓库忽略的 `cache/projects.txt`，只存相对于用户主目录的路径。CLI 和服务用相同的 `READER_PROJECT_ROOT`（允许的根）和 `READER_PROJECTS_FILE`（清单）；更换根时换用匹配的清单。已登记文件修改后，刷新本地页面即可读到新内容。清单是授权边界，仅授予可信操作者写权限。
+- 登录后从首页「项目文档」或 `/projects` 进入。文件按父目录分组，不向知识库索引、搜索和随机学习添加项目目录。文档直链首次登录后回到原文；可用 `READER_BASE_URL` 设置不带认证参数的 HTTPS 站点地址，未设置时输出相对路径。
+- 项目 Markdown 使用阅读器排版。自包含 HTML 在隔离的 iframe 中执行内联脚本，支持目录、搜索和勾选。常用 `localStorage` 方法按文档隔离，最多保存 64 Ki 字符，仅限当前浏览器。不要依赖外部资源、相对附件、后端接口或跨设备同步交互状态。只登记可信文档，目录批量登记前先预览。
+
+### 可选：把已登记的 OneDrive 文档送到另一台 Reader
+
+只有在确认材料允许同步、且两端完成配置后使用。默认不联网、不改知识库同步任务。**登记成功不代表手机已可访问**。
+
+1. 在登记端将 `READER_PROJECT_ROOT` 设为对应的 OneDrive 根目录，`READER_PROJECTS_FILE` 设为该根下的 `_Reader/projects.txt`（知识库之外），再执行登记。OneDrive 同步的是原项目和一份路径清单，不另建文档正本。本地其他目录不会因此上传。
+2. 接收端由同步用户显式执行 `python3 reader.py pull onedrive: /srv/clippings/projects`，指定与登记端相匹配的 rclone 根和**独立的专用缓存**。使用已有 `RCLONE_CONFIG` / `RCLONE_BIN` 配置。仅拉取清单及列出的文件，每次全量刷新该清单（单次文档传输上限 128 MiB）。成功后切换 `current` 并清理上一份受管缓存；清单缺失、无效或传输失败保留原缓存。
+3. 接收端 Reader 使用 `READER_PROJECT_ROOT=/srv/clippings/projects/current/files` 和 `READER_PROJECTS_FILE=/srv/clippings/projects/current/projects.txt`，确保同步用户与 Reader 共享只读组权限。不要将缓存放到 `MD_ROOTS` 下。
+4. 新增、修改和撤销均在清单及原件同步后、下次 `pull` 成功时在线生效。撤销全部请保留空清单，不要删除清单。确认手机登录后能从直链打开；撤销并拉取后，旧链接应返回 404。本仓库不自动安装定时器，也不把写入权限交给网页。
+
 ## 推荐部署架构
 
 ```text
@@ -44,7 +72,8 @@ OneDrive: 知识库/ ──(rclone --onedrive-delta 单向只读)──▶ /srv/
 
 ## 文件说明
 
-- `server.py`：单文件阅读器后端与嵌入式前端（Python 3.9+）
+- `server.py`：阅读器后端与嵌入式前端（Python 3.9+）
+- `reader.py`：项目文档登记、授权清单读取与可选的接收端拉取，和 `server.py` 一同部署
 - `sync-onedrive.sh`：OneDrive 单向增量同步脚本（基于 `rclone`）
 - `test_server.py`：索引、标签、双语渲染、分页、随机学习与 `/api/state` 自动化测试
 
@@ -65,6 +94,9 @@ python3 server.py
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
 | `MD_ROOTS` | 知识库根目录，格式 `key:label=path` | `kb:知识库=~/Library/CloudStorage/OneDrive-个人/知识库` |
+| `READER_PROJECT_ROOT` | 项目文档相对路径的解析根，不扫描整个根 | 当前用户主目录 |
+| `READER_PROJECTS_FILE` | 项目登记清单 | `./cache/projects.txt` |
+| `READER_BASE_URL` | CLI 输出直链时使用的 HTTPS 站点 | 空 |
 | `READER_TOKEN` | 访问令牌（Cookie 认证 / `?k=` / `POST /login`） | 启动时随机生成 |
 | `STATE_FILE` | 跨设备阅读态 JSON 路径 | `./cache/reading-state.json` |
 | `THUMB_CACHE` | 缩略图缓存目录 | `./cache/thumbs` |
@@ -75,8 +107,8 @@ python3 server.py
 ## 生产部署示例
 
 ```bash
-scp server.py sync-onedrive.sh your-server:/opt/md-reader/
-ssh your-server 'chmod 0755 /opt/md-reader/sync-onedrive.sh && sudo systemctl restart md-reader'
+scp server.py reader.py your-server:/opt/md-reader/
+ssh your-server 'sudo systemctl restart md-reader'
 ```
 
 ## 安全注意
