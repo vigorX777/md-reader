@@ -155,6 +155,49 @@ class ProjectTests(unittest.TestCase):
                 httpd.shutdown()
                 thread.join()
 
+    @unittest.skipUnless(shutil.which("node"), "本地未安装 node")
+    def test_project_frame_history_hash_shim(self) -> None:
+        script = """
+const src = process.argv[1];
+const calls = [];
+const history = {
+  replaceState(...args) { calls.push(['replaceState', ...args]); },
+  pushState(...args) { calls.push(['pushState', ...args]); },
+};
+const frame = { contentWindow: {}, dataset: { policy: '', content: '' }, removeAttribute() {} };
+const document = { getElementById() { return frame; } };
+const localStorage = { getItem() { return '{}'; }, setItem() {} };
+const location = { pathname: '/projects/a/b', href: 'about:srcdoc#old', hash: '#old' };
+const window = { addEventListener() {} };
+new Function('document', 'localStorage', 'location', 'window', 'history', src)(
+  document, localStorage, location, window, history
+);
+const match = frame.srcdoc.match(/<script>\\(([\\s\\S]+)\\)\\(/);
+if (!match) throw new Error('bootstrap missing');
+const init = new Function('window', 'location', 'history', 'parent', 'return ' + match[1])(
+  window, location, history, { postMessage() {} }
+);
+init('{}');
+history.replaceState(null, '', '#p1');
+history.pushState({ page: 2 }, '', '#p2');
+history.replaceState(null, '');
+history.pushState(null, '', 'https://example.invalid/x');
+const expected = [
+  ['replaceState', null, '', 'about:srcdoc#p1'],
+  ['pushState', { page: 2 }, '', 'about:srcdoc#p2'],
+  ['replaceState', null, ''],
+  ['pushState', null, '', 'https://example.invalid/x'],
+];
+if (JSON.stringify(calls) !== JSON.stringify(expected)) {
+  throw new Error('unexpected calls: ' + JSON.stringify(calls));
+}
+"""
+        proc = subprocess.run(
+            ["node", "-e", script, server.PROJECT_FRAME_SCRIPT],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
     @unittest.skipUnless(shutil.which("rclone"), "本地未安装 rclone")
     def test_local_mirror_only_pulls_allowlisted_documents(self) -> None:
         mirror = self.base / "mirror"

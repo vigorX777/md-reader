@@ -3568,6 +3568,19 @@ PROJECT_FRAME_SCRIPT = r"""
       else if(location.hash===hash) document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
       else location.hash = hash;
     });
+    function sameDocumentUrl(url) {
+      return typeof url === 'string' && url.startsWith('#')
+        ? location.href.split('#')[0] + url
+        : url;
+    }
+    for (const method of ['replaceState', 'pushState']) {
+      const original = history[method].bind(history);
+      history[method] = function(state, title, url) {
+        return arguments.length < 3
+          ? original(state, title)
+          : original(state, title, sameDocumentUrl(url));
+      };
+    }
     const values = new Map(Object.entries(JSON.parse(initial)));
     function save() {
       parent.postMessage(JSON.stringify(Object.fromEntries(values)), '*');
