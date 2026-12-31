@@ -4,12 +4,15 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 
@@ -30,8 +33,8 @@ def project_url(folder: str) -> str:
     return "/projects/" + identifier(folder)
 
 
-def document_url(relative: str) -> str:
-    return project_url(str(PurePosixPath(relative).parent)) + "/" + identifier(relative)
+def document_url(relative: str, doc_id: str | None = None) -> str:
+    return project_url(str(PurePosixPath(relative).parent)) + "/" + (doc_id or identifier(relative))
 
 
 def display_link(route: str) -> str:
@@ -59,21 +62,45 @@ def allowed_document(relative: str) -> bool:
     )
 
 
-def load_registry(path: Path | None = None) -> set[str]:
+@dataclass
+class Subscriptions:
+    folders: set[str] = field(default_factory=set)
+    single: set[str] = field(default_factory=set)
+    excluded: set[str] = field(default_factory=set)
+
+    def lines(self) -> set[str]:
+        return self.single | {folder + "/" for folder in self.folders} | {
+            "-\t" + name for name in self.excluded
+        }
+
+
+def subscriptions(path: Path | None = None) -> Subscriptions:
+    rules = Subscriptions()
     try:
         lines = (path or REGISTRY).read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         if path is not None:
             raise
-        return set()
-    if not all(allowed_document(line) for line in lines):
-        raise ValueError("登记清单含无效路径，已停止读取")
-    return set(lines)
+        return rules
+    for line in lines:
+        if line.endswith("/") and allowed_path(line[:-1]):
+            rules.folders.add(line[:-1])
+        elif line.startswith("-\t") and allowed_document(line[2:]):
+            rules.excluded.add(line[2:])
+        elif allowed_document(line):
+            folder = os.path.dirname(line)
+            if folder:
+                rules.folders.add(folder)
+            else:
+                rules.single.add(line)
+        else:
+            raise ValueError("登记清单含无效路径，已停止读取")
+    if any(os.path.dirname(name) not in rules.folders for name in rules.excluded):
+        raise ValueError("排除项必须属于已登记目录")
+    return rules
 
 
-def save_registry(files: set[str], path: Path | None = None) -> None:
-    destination = path or REGISTRY
-    data = "".join(relative + "\n" for relative in sorted(files))
+def atomic_write(destination: Path, data: str) -> None:
     descriptor, name = tempfile.mkstemp(dir=destination.parent, prefix=".projects-")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -81,6 +108,89 @@ def save_registry(files: set[str], path: Path | None = None) -> None:
         os.replace(name, destination)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def save_registry(files: set[str], path: Path | None = None) -> None:
+    atomic_write(path or REGISTRY, "".join(name + "\n" for name in sorted(files)))
+
+
+@dataclass
+class Document:
+    key: str
+    ids: list[str]
+    blocked_by: str = ""
+
+
+@dataclass
+class Catalog:
+    entries: dict[str, Document] = field(default_factory=dict)
+    retired: set[str] = field(default_factory=set)
+
+    @classmethod
+    def read(cls, path: Path) -> Catalog:
+        try:
+            data = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return cls()
+        if not data:
+            return cls()
+        try:
+            raw = json.loads(data)
+            catalog = cls({name: Document(**value) for name, value in raw["entries"].items()},
+                          set(raw["retired"]))
+            for name, entry in catalog.entries.items():
+                if not allowed_document(name) or not all(re.fullmatch("[0-9a-f]{24}", link) for link in entry.ids):
+                    raise ValueError("文档索引无效")
+            return catalog
+        except (KeyError, TypeError, AttributeError) as error:
+            raise ValueError("文档索引无效") from error
+
+    def write(self, path: Path) -> None:
+        data = {"entries": {name: asdict(entry) for name, entry in self.entries.items()},
+                "retired": sorted(self.retired)}
+        atomic_write(path, json.dumps(data, ensure_ascii=False, sort_keys=True))
+
+    def visible(self) -> dict[str, list[str]]:
+        return {name: entry.ids for name, entry in self.entries.items() if entry.ids and not entry.blocked_by}
+
+    def refresh(self, found: dict[str, str], excluded: set[str]) -> Catalog:
+        previous = {entry.key: entry for entry in self.entries.values()}
+        if len(set(found.values())) != len(found):
+            raise ValueError("同目录文件标识冲突，无法安全匹配")
+        reserved = self.retired.union(link for entry in previous.values() for link in entry.ids)
+        updated = Catalog()
+        for name, key in sorted(found.items()):
+            prior = previous.get(key)
+            blocked = name if name in excluded else ""
+            if prior and prior.blocked_by in excluded:
+                blocked = prior.blocked_by
+            ids = []
+            if not blocked:
+                ids = list(prior.ids) if prior else []
+                path_id = identifier(name)
+                if not ids or path_id not in reserved:
+                    while path_id in reserved:
+                        path_id = identifier(path_id + "\0next")
+                    ids.append(path_id)
+                reserved.update(ids)
+            updated.entries[name] = Document(key, ids, blocked)
+        updated.retired = reserved.difference(link for entry in updated.entries.values() for link in entry.ids)
+        return updated
+
+    def restore(self, old_route: str, current_route: str) -> None:
+        for name, ids in self.visible().items():
+            if current_route not in {document_url(name, link) for link in ids}:
+                continue
+            old_id = old_route.rsplit("/", 1)[-1]
+            if not re.fullmatch("[a-f0-9]{24}", old_id) or document_url(name, old_id) != old_route:
+                raise ValueError("只能恢复同一项目内的旧链接")
+            if old_id in ids:
+                return
+            if old_id in self.retired or any(old_id in links for links in self.visible().values()):
+                raise ValueError("不能复用已撤销或被占用的链接")
+            ids.append(old_id)
+            return
+        raise ValueError("当前文档未找到")
 
 
 def read_document(relative: str) -> str:
@@ -118,44 +228,161 @@ def target_path(raw: str, registering: bool) -> str:
     return relative
 
 
-def select_files(relative: str) -> set[str]:
-    target = ROOT / relative
-    candidates = target.iterdir() if target.is_dir() else [target]
-    selected = set()
-    for item in candidates:
-        name = item.relative_to(ROOT).as_posix()
+def local_files(root: Path, rules: Subscriptions) -> dict[str, str]:
+    found = {}
+
+    def add(item: Path) -> None:
+        name = item.relative_to(root).as_posix()
         if not allowed_document(name):
-            continue
-        info = item.lstat()
+            return
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            return
         if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BYTES:
-            selected.add(name)
-    if not selected:
-        raise ValueError("未找到可登记的 Markdown 或 HTML 文件（仅当前层，单文件 ≤ 20 MiB）")
-    return selected
+            identity = f"{info.st_dev}:{info.st_ino}:{getattr(info, 'st_birthtime', '')}"
+            if info.st_nlink > 1:
+                identity += ":" + item.name
+            found[name] = identifier(f"{os.path.dirname(name)}\0{identity}")
+
+    for folder in rules.folders:
+        directory = root / folder
+        if directory.resolve() != directory or not directory.is_dir():
+            continue
+        for item in directory.iterdir():
+            add(item)
+    for name in rules.single:
+        add(root / name)
+    return found
+
+
+def remote_files(binary: str, source: str, rules: Subscriptions) -> dict[str, str]:
+    found = {name: identifier(name) for name in rules.single}
+    for folder in sorted(rules.folders):
+        remote = source + ("" if source.endswith((":", "/")) else "/") + folder
+        result = subprocess.run([binary, "lsjson", remote, "--files-only", "--no-modtime",
+                                 "--no-mimetype"], stdout=subprocess.PIPE, encoding="utf-8", check=True)
+        for item in json.loads(result.stdout):
+            filename = item["Path"]
+            name = folder + "/" + filename
+            if ("/" in filename or not allowed_document(name) or item.get("IsDir")
+                    or not 0 <= item["Size"] <= MAX_BYTES):
+                continue
+            if not item.get("ID"):
+                raise ValueError("同步源未提供稳定的文件 ID")
+            found[name] = identifier(folder + "\0" + item["ID"])
+    return found
+
+
+def local_index() -> Path:
+    key = identifier(f"{ROOT}\0{REGISTRY.absolute()}")
+    return Path.home() / ".cache" / "md-reader" / (key + ".json")
+
+
+@contextmanager
+def locked_index(dry_run: bool = False):
+    index = local_index()
+    if dry_run:
+        yield index
+        return
+    index.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with index.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield index
+
+
+def documents() -> dict[str, list[str]]:
+    marker = REGISTRY.parent / ".reader-cache"
+    if ROOT == REGISTRY.parent / "files" and marker.is_file():
+        manifest = REGISTRY.resolve(strict=True)
+        names = load_registry(manifest)
+        index = manifest.parent / ".reader-cache"
+        if not index.stat().st_size:
+            return {name: [identifier(name)] for name in names}
+        visible = Catalog.read(index).visible()
+        if names != visible.keys():
+            raise ValueError("镜像索引与清单不一致")
+        return visible
+    if not REGISTRY.exists() and not local_index().exists():
+        return {}
+    with locked_index() as index:
+        rules = subscriptions()
+        previous = Catalog.read(index)
+        catalog = previous.refresh(local_files(ROOT, rules), rules.excluded)
+        if catalog != previous:
+            catalog.write(index)
+        return catalog.visible()
+
+
+def load_registry(path: Path | None = None) -> set[str]:
+    if path is None:
+        return set(documents())
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not all(allowed_document(line) for line in lines):
+        raise ValueError("镜像清单含无效路径")
+    return set(lines)
 
 
 def update(action: str, relative: str, dry_run: bool) -> None:
-    files = load_registry()
+    rules = subscriptions()
+    original = rules.lines()
+    directory = relative in rules.folders or (ROOT / relative).is_dir()
+    folder = relative if directory else os.path.dirname(relative)
+    if not directory and not allowed_document(relative):
+        raise ValueError("请指定有效文档或目录")
     if action == "register":
-        affected = select_files(relative)
-        updated = files | affected
-        link = display_link(document_url(relative) if relative in affected else project_url(relative))
-    else:
-        affected = {name for name in files if name == relative or str(PurePosixPath(name).parent) == relative}
-        if not affected:
+        display_link("/")
+    with locked_index(dry_run) as index:
+        previous = Catalog.read(index)
+        found = local_files(ROOT, rules)
+        before = previous.refresh(found, rules.excluded)
+        if action == "register":
+            if folder:
+                rules.folders.add(folder)
+            else:
+                rules.single.add(relative)
+            found = local_files(ROOT, rules)
+            if not directory:
+                if relative not in found:
+                    raise ValueError("文件不存在、不是普通文件或超过 20 MiB")
+                rules.excluded.discard(relative)
+                if relative in before.entries:
+                    rules.excluded.discard(before.entries[relative].blocked_by)
+        elif directory and folder in rules.folders:
+            rules.folders.remove(folder)
+            rules.excluded = {name for name in rules.excluded if os.path.dirname(name) != folder}
+            found = {name: key for name, key in found.items() if os.path.dirname(name) != folder}
+        elif relative in rules.single:
+            rules.single.remove(relative)
+            found.pop(relative, None)
+        elif folder in rules.folders:
+            rules.excluded.add(relative)
+        else:
             raise ValueError("该路径尚未登记")
-        updated = files - affected
-    if not dry_run and updated != files:
-        save_registry(updated)
+        updated = before.refresh(found, rules.excluded)
+        visible = updated.visible()
+        changed = set(visible) ^ set(before.visible())
+        if action == "register":
+            affected = {name for name in visible if os.path.dirname(name) == folder} if folder else {relative}
+            route = project_url(folder) if directory else document_url(relative, visible[relative][0])
+        else:
+            affected = changed
+        if not dry_run:
+            if original != rules.lines():
+                save_registry(rules.lines())
+            if updated != previous:
+                updated.write(index)
     label = "登记" if action == "register" else "撤销"
-    print(f"{'预览，未写入 · ' if dry_run else ''}{label} {len(affected)} 份，变更 {len(updated ^ files)} 份")
+    if action == "register" and folder:
+        print("将持续发现该目录当层的 Markdown 和 HTML，不含子目录")
+    print(f"{'预览，未写入 · ' if dry_run else ''}{label} {len(affected)} 份，变更 {len(changed)} 份")
     for name in sorted(affected):
         print(name)
     if action == "register" and not dry_run:
-        print(f"Reader 入口（未验证线上同步）：{link}")
+        print(f"Reader 入口（未验证线上同步）：{display_link(route)}")
 
 
-def pull(source: str, mirror: Path) -> None:
+def pull(source: str, mirror: Path, restore_link: list[str] | None = None) -> None:
     if not source or source.startswith("-") or not mirror.is_absolute():
         raise ValueError("需要明确的同步源和专用缓存绝对路径")
     mirror.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -177,26 +404,33 @@ def pull(source: str, mirror: Path) -> None:
         if current.exists() and not old:
             raise ValueError("缓存位置已被占用")
         transfer({"_Reader/projects.txt"}, Path(work), "2M")
-        selected = load_registry(Path(work) / "_Reader" / "projects.txt")
+        rules = subscriptions(Path(work) / "_Reader" / "projects.txt")
+        previous = Catalog.read(mirror / old / ".reader-cache") if old else Catalog()
+        if ":" not in source:
+            found = local_files(Path(source).resolve(strict=True), rules)
+        else:
+            found = remote_files(binary, source, rules)
+        catalog = previous.refresh(found, rules.excluded)
+        if restore_link:
+            catalog.restore(*restore_link)
+        selected = set(catalog.visible())
         staging = Path(work) / "snapshot"
         staging.mkdir(mode=0o750)
         documents = staging / "files"
         documents.mkdir()
         if selected:
             transfer(selected, documents, "128M")
-        available = set()
         for name in selected:
             item = documents / name
-            if item.is_file():
-                if item.stat().st_size > MAX_BYTES:
-                    item.unlink()
-                    continue
-                item.chmod(0o640)
-                available.add(name)
+            if not item.is_file() or item.is_symlink() or item.stat().st_size > MAX_BYTES:
+                raise ValueError("文件缺失或超限，取消本次切换")
+            item.chmod(0o640)
         manifest = staging / "projects.txt"
-        save_registry(available, manifest)
+        save_registry(selected, manifest)
         manifest.chmod(0o640)
-        (staging / ".reader-cache").touch()
+        index = staging / ".reader-cache"
+        catalog.write(index)
+        index.chmod(0o640)
         generation = "reader-" + os.urandom(12).hex()
         pointer = mirror / (generation + ".link")
         pointer.symlink_to(generation)
@@ -207,13 +441,13 @@ def pull(source: str, mirror: Path) -> None:
             pointer.unlink(missing_ok=True)
         if old and (mirror / old).is_dir():
             shutil.rmtree(mirror / old)
-        print(f"项目文档已就绪 {len(available)} 份，不可用 {len(selected - available)} 份")
+        print(f"项目文档已就绪 {len(selected)} 份，不可用 0 份")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="reader", description="按需登记项目文档，不上传、不改动原件")
     commands = parser.add_subparsers(dest="action", required=True)
-    for action, label in (("register", "登记文件或目录当层文档"), ("unregister", "撤销文件或目录当层的登记")):
+    for action, label in (("register", "订阅文件所在目录或指定目录的当层文档"), ("unregister", "排除单份文件或撤销整个目录")):
         command = commands.add_parser(action, help=label)
         command.add_argument("path", help="指定文件或目录；当前目录请明确传入 .")
         command.add_argument("--dry-run", action="store_true", help="只预览范围，不写入清单")
@@ -221,16 +455,17 @@ def main() -> None:
     sync = commands.add_parser("pull", help="接收端按远端登记清单拉取文档，独立于知识库")
     sync.add_argument("source", help="rclone 源根目录，清单固定为其下的 _Reader/projects.txt")
     sync.add_argument("mirror", type=Path, help="接收端专用缓存目录的绝对路径")
+    sync.add_argument("--restore-link", nargs=2, metavar=("OLD", "CURRENT"), help="迁移已核实的同项目历史书签")
     args = parser.parse_args()
     try:
         if args.action == "pull":
-            pull(args.source, args.mirror)
+            pull(args.source, args.mirror, args.restore_link)
             return
         if args.action == "list":
-            files = load_registry()
+            files = documents()
             print(f"已登记 {len(files)} 份")
             for name in sorted(files):
-                print(f"{name}\t{display_link(document_url(name))}")
+                print(f"{name}\t{display_link(document_url(name, files[name][0]))}")
             return
         relative = target_path(args.path, args.action == "register")
         if args.dry_run:

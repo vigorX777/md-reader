@@ -3652,7 +3652,7 @@ def project_document(relative: str, content: str) -> str:
 def projects_page(route: str) -> tuple[str, int]:
     missing = read_topbar("/projects", "项目文档") + "<div class='empty-box'>文档未登记、已撤销或暂不可用。</div>"
     try:
-        files = reader.load_registry()
+        files = reader.documents()
     except (OSError, ValueError):
         return page_shell("登记清单不可用", missing), 503
     groups: dict[str, list[str]] = {}
@@ -3677,9 +3677,9 @@ def projects_page(route: str) -> tuple[str, int]:
         title = os.path.basename(folder) if folder != "." else "根目录"
         top = read_topbar("/projects", "项目文档")
         for relative in groups[folder]:
-            url = reader.document_url(relative)
+            urls = [reader.document_url(relative, link) for link in files[relative]]
             filename = os.path.basename(relative)
-            if url == route:
+            if route in urls:
                 try:
                     content = reader.read_document(relative)
                 except (OSError, ValueError):
@@ -3687,7 +3687,7 @@ def projects_page(route: str) -> tuple[str, int]:
                 return page_shell(filename, project_document(relative, content)), 200
             label = "MD" if filename.lower().endswith(".md") else "HTML"
             rows.append(
-                f"<a class='item-row' href='{url}'>{_ico('doc')}<span class='item-title'>"
+                f"<a class='item-row' href='{urls[0]}'>{_ico('doc')}<span class='item-title'>"
                 f"{esc(os.path.splitext(filename)[0])}</span><span class='format'>{label}</span></a>"
             )
         if route != reader.project_url(folder):

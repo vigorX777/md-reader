@@ -34,15 +34,17 @@
 ```bash
 alias reader='python3 "$HOME/Vibecoding/md-reader/reader.py"'
 reader register . --dry-run       # 预览当前目录，不写清单
-reader register "学习手册.html"    # 只登记这一份，返回文档入口
-reader register .                 # 或登记当前层符合条件的文件，返回项目入口
+reader register "学习手册.html"    # 订阅所在目录当层，返回该文档入口
+reader register .                 # 或直接订阅当前目录，返回项目入口
 reader list                       # 查看所有登记项和直达路径
-reader unregister "学习手册.html"  # 撤销一份，保留原件
-reader unregister .               # 撤销当前层所有登记，不影响子目录
+reader unregister "学习手册.html"  # 排除该文档，其他文档继续自动发现
+reader unregister .               # 停止订阅整个目录，不影响独立登记的子目录
 ```
 
-- 不传路径不会默认登记。支持 `.md`、`.html`、`.htm`（单份 ≤ 20 MiB），不递归、不跟随符号链接，不收隐藏路径、受保护目录、`AGENTS.md`、`CLAUDE.md`。目录登记是**当次文件清单**，新建文件需要再次触发。重复登记去重，按相对路径识别；重命名后撤销旧路径、登记新路径。
-- 默认只在本机生效。清单在仓库忽略的 `cache/projects.txt`，只存相对于用户主目录的路径。CLI 和服务用相同的 `READER_PROJECT_ROOT`（允许的根）和 `READER_PROJECTS_FILE`（清单）；更换根时换用匹配的清单。已登记文件修改后，刷新本地页面即可读到新内容。清单是授权边界，仅授予可信操作者写权限。
+- **范围变化**：只要登记过一个文件，其所在目录当层现有和新增的 `.md`、`.html`、`.htm`（单份 ≤ 20 MiB）都会显示，旧版清单同样适用。升级前先核对同层文档是否允许共享。不递归、不跟随符号链接，不收隐藏路径、受保护目录、`AGENTS.md`、`CLAUDE.md`。禁止订阅整个允许根目录；直接位于该根的文件只登记单份。
+- 默认只在本机生效。CLI 和服务使用相同的 `READER_PROJECT_ROOT`（默认主目录）和 `READER_PROJECTS_FILE`（默认 `cache/projects.txt`）。清单接受旧版相对文件路径、新版以 `/` 结尾的目录行，以及 `-` 加制表符和相对路径的排除行。用 CLI 维护，勿手动删除索引。只授予可信操作者写权限。
+- **固定链接**：本机按文件系统标识、OneDrive 按文件 ID 识别同目录改名，不用文件内容猜测。列表保留首次发现时的链接。改名无需撤销再登记。删除重建、跨目录移动或更换存储后端不保证延续。撤销后旧链接失效；重新开放被排除的文件请明确 `register` 该文件，重新订阅整个目录不会清除已有单份排除。
+- 本机刷新页面或执行 `list` 时发现变化，索引保存在运行用户的 `~/.cache/md-reader/`；CLI 和本机服务宜使用同一用户。云端每次成功拉取将索引 `.reader-cache` 连同镜像原子切换。索引保留历史链接和已撤销的 ID，应随镜像备份。对升级前已改名、能核实归属的旧书签，可在一次 `pull` 时加 `--restore-link <旧相对路由> <现相对路由>`，仅接受同项目内未被占用或撤销的链接。
 - 登录后从首页「项目文档」或 `/projects` 进入。文件按父目录分组，不向知识库索引、搜索和随机学习添加项目目录。文档直链首次登录后回到原文；可用 `READER_BASE_URL` 设置不带认证参数的 HTTPS 站点地址，未设置时输出相对路径。
 - 项目 Markdown 使用阅读器排版。自包含 HTML 在隔离的 iframe 中执行内联脚本，支持目录、搜索和勾选。常用 `localStorage` 方法按文档隔离，最多保存 64 Ki 字符，仅限当前浏览器。不要依赖外部资源、相对附件、后端接口或跨设备同步交互状态。只登记可信文档，目录批量登记前先预览。
 
@@ -51,7 +53,7 @@ reader unregister .               # 撤销当前层所有登记，不影响子�
 只有在确认材料允许同步、且两端完成配置后使用。默认不联网、不改知识库同步任务。**登记成功不代表手机已可访问**。
 
 1. 在登记端将 `READER_PROJECT_ROOT` 设为对应的 OneDrive 根目录，`READER_PROJECTS_FILE` 设为该根下的 `_Reader/projects.txt`（知识库之外），再执行登记。OneDrive 同步的是原项目和一份路径清单，不另建文档正本。本地其他目录不会因此上传。
-2. 接收端由同步用户显式执行 `python3 reader.py pull onedrive: /srv/clippings/projects`，指定与登记端相匹配的 rclone 根和**独立的专用缓存**。使用已有 `RCLONE_CONFIG` / `RCLONE_BIN` 配置。仅拉取清单及列出的文件，每次全量刷新该清单（单次文档传输上限 128 MiB）。成功后切换 `current` 并清理上一份受管缓存；清单缺失、无效或传输失败保留原缓存。
+2. 接收端由同步用户执行 `python3 reader.py pull onedrive: /srv/clippings/projects`，指定与登记端相匹配的 rclone 根和**独立的专用缓存**。使用已有 `RCLONE_CONFIG` / `RCLONE_BIN` 配置。只列举已订阅目录的当层文件，按筛选清单拉取（单次文档传输上限 128 MiB）。远端需提供 `rclone lsjson` 文件 ID。成功后切换 `current` 并清理上一份受管缓存；清单缺失、无效或传输失败保留原缓存。
 3. 接收端 Reader 使用 `READER_PROJECT_ROOT=/srv/clippings/projects/current/files` 和 `READER_PROJECTS_FILE=/srv/clippings/projects/current/projects.txt`，确保同步用户与 Reader 共享只读组权限。不要将缓存放到 `MD_ROOTS` 下。
 4. 新增、修改和撤销均在清单及原件同步后、下次 `pull` 成功时在线生效。撤销全部请保留空清单，不要删除清单。确认手机登录后能从直链打开；撤销并拉取后，旧链接应返回 404。本仓库不自动安装定时器，也不把写入权限交给网页。
 

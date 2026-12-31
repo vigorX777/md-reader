@@ -44,6 +44,9 @@ class ProjectTests(unittest.TestCase):
         settings = patch.multiple(reader, ROOT=self.source, REGISTRY=self.registry)
         settings.start()
         self.addCleanup(settings.stop)
+        home = patch.dict(os.environ, HOME=str(self.base))
+        home.start()
+        self.addCleanup(home.stop)
         login = patch.object(server, "TOKEN", os.urandom(16).hex())
         login.start()
         self.addCleanup(login.stop)
@@ -68,7 +71,7 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(self.registry.parent.exists())
         self.assertEqual(server.projects_page(self.url)[1], 404)
         self.assertIn(self.url, self.cli("register", self.document.name))
-        self.assertEqual(reader.load_registry(), {self.relative})
+        self.assertEqual(reader.load_registry(), {self.relative, "项目 A/手册.html"})
         self.assertIn("变更 0 份", self.cli("register", self.document.name))
         self.assertEqual(self.registry.stat().st_mode & 0o777, 0o600)
         self.assertIn(self.url, self.cli("list"))
@@ -80,12 +83,76 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("项目 A", server.projects_page("/projects")[0])
         self.assertIn(self.url, server.projects_page(reader.project_url("项目 A"))[0])
         (self.folder / "新文件.md").write_text("new", encoding="utf-8")
-        self.assertEqual(server.projects_page(reader.document_url("项目 A/新文件.md"))[1], 404)
+        self.assertEqual(server.projects_page(reader.document_url("项目 A/新文件.md"))[1], 200)
         self.cli("unregister", self.document.name)
         self.assertEqual(server.projects_page(self.url)[1], 404)
         self.assertEqual(self.document.read_text(encoding="utf-8"), "# 第二版")
         self.cli("unregister", ".")
         self.assertEqual(reader.load_registry(), set())
+
+    def test_directory_membership_and_stable_bookmarks(self) -> None:
+        self.registry.parent.mkdir()
+        self.registry.write_text(self.relative + "\n", encoding="utf-8")
+        self.assertIn(self.url, self.cli("list"))
+        moved = self.document.rename(self.folder / "改名.md")
+        moved.write_text("after rename", encoding="utf-8")
+        self.document.write_text("unrelated", encoding="utf-8")
+        self.assertIn("after rename", server.projects_page(self.url)[0])
+        self.assertIn("改名.md\t" + self.url, self.cli("list"))
+        self.assertEqual(len(reader.documents()), 2)
+        self.assertIn("变更 1 份", self.cli("unregister", moved.name, "--dry-run"))
+        self.assertEqual(server.projects_page(self.url)[1], 200)
+        self.cli("unregister", moved.name)
+        moved = moved.rename(self.folder / "再次改名.md")
+        self.assertEqual(server.projects_page(self.url)[1], 404)
+        self.assertNotIn(moved.name, self.cli("list"))
+        self.cli("register", moved.name)
+        self.assertIn(moved.name, self.cli("list"))
+        self.assertEqual(server.projects_page(self.url)[1], 404)
+        self.cli("unregister", ".")
+        self.assertEqual(reader.documents(), {})
+        self.assertEqual(self.registry.stat().st_size, 0)
+
+    def test_root_document_does_not_subscribe_entire_drive(self) -> None:
+        for name in ("one.md", "two.md"):
+            (self.source / name).write_text("root", encoding="utf-8")
+        self.cli("register", "../one.md")
+        self.assertEqual(reader.load_registry(), {"one.md"})
+        self.cli("unregister", "../one.md")
+        self.assertEqual(reader.load_registry(), set())
+
+    def test_remote_identity_and_filtering(self) -> None:
+        rules = reader.Subscriptions(folders={"项目 A"})
+        listing = [{"ID": str(index), "Path": name, "Size": 123}
+                   for index, name in enumerate(("one.md", "two.md", "sub/x.md", "AGENTS.md",
+                                                 ".secret.htm", "x.pdf", "../bad.md"))]
+        listing.append({"ID": "large", "Path": "large.html", "Size": reader.MAX_BYTES + 1})
+
+        def discover():
+            with patch.object(subprocess, "run") as invoke:
+                invoke.return_value.stdout = json.dumps(listing)
+                files = reader.remote_files("rclone", "drive:", rules)
+                command = invoke.call_args.args[0]
+                self.assertEqual(command[1:3], ["lsjson", "drive:项目 A"])
+                self.assertNotIn("--recursive", command)
+                return files
+
+        catalog = reader.Catalog().refresh(discover(), set())
+        self.assertEqual(set(catalog.visible()), {"项目 A/one.md", "项目 A/two.md"})
+        first = catalog.visible()["项目 A/one.md"][0]
+        listing[0]["Path"] = "renamed.md"
+        listing[1]["Path"] = "one.md"
+        catalog = catalog.refresh(discover(), set())
+        self.assertEqual(catalog.visible()["项目 A/renamed.md"][0], first)
+        self.assertNotIn(first, catalog.visible()["项目 A/one.md"])
+        with self.assertRaises(ValueError):
+            catalog.restore(reader.document_url("other/x.md"), reader.document_url("项目 A/one.md"))
+        catalog = catalog.refresh({}, set()).refresh(discover(), set())
+        self.assertIn(first, catalog.retired)
+        self.assertNotIn(first, catalog.visible()["项目 A/one.md"])
+        listing[0].pop("ID")
+        with self.assertRaises(ValueError):
+            discover()
 
     def test_registration_rejects_untrusted_paths(self) -> None:
         self.cli("register", "", ok=False)
@@ -101,7 +168,8 @@ class ProjectTests(unittest.TestCase):
         self.cli("register", self.document.name, ok=False)
         self.assertEqual(server.projects_page(self.url)[1], 404)
         self.cli("unregister", self.document.name)
-        for path in ("../outside.md", "/tmp/outside.md", "dir/../file.md", ".hidden/file.md", "file.txt"):
+        for path in ("../outside.md", "/tmp/outside.md", "dir/../file.md", ".hidden/file.md", "file.txt",
+                     "/", "../", "OpsData/", ".private/", "nested/../", "-\tother/report.md"):
             self.registry.write_text(path, encoding="utf-8")
             with self.assertRaises(ValueError):
                 reader.load_registry()
@@ -199,17 +267,28 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     @unittest.skipUnless(shutil.which("rclone"), "本地未安装 rclone")
-    def test_local_mirror_only_pulls_allowlisted_documents(self) -> None:
+    def test_mirror_discovers_only_subscribed_folder_and_preserves_links(self) -> None:
         mirror = self.base / "mirror"
         self.cli("register", self.document.name)
-        (self.folder / "不应同步.md").write_text("other", encoding="utf-8")
-        self.cli("pull", str(self.source), str(mirror))
+        sibling = self.folder / "当层.HTML"
+        sibling.write_text("other", encoding="utf-8")
+        (self.folder / "nested").mkdir()
+        (self.folder / "nested/deep.md").write_text("private", encoding="utf-8")
+        (self.source / "outside.md").write_text("outside", encoding="utf-8")
+        (self.folder / "link.md").symlink_to(self.source / "outside.md")
+        for name in ("AGENTS.md", ".hidden.md", "note.pdf", "CLAUDE.md"):
+            (self.folder / name).write_text("private", encoding="utf-8")
+        old = reader.document_url("项目 A/旧稿.md")
+        self.cli("pull", str(self.source), str(mirror), "--restore-link", old, self.url)
         live = mirror / "current"
         document = live / "files" / self.relative
         self.assertEqual(document.read_bytes(), self.document.read_bytes())
         self.assertEqual(list((live / "files").rglob("*.md")), [document])
+        self.assertEqual({item.name for item in (live / "files").rglob("*") if item.is_file()},
+                         {self.document.name, sibling.name})
         with patch.multiple(reader, ROOT=live / "files", REGISTRY=live / "projects.txt"):
             self.assertIn("第一版", server.projects_page(self.url)[0])
+            self.assertIn("第一版", server.projects_page(old)[0])
             self.document.write_text("updated", encoding="utf-8")
             self.cli("pull", str(self.source), str(mirror))
             self.assertIn("updated", server.projects_page(self.url)[0])
@@ -217,10 +296,20 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         self.cli("pull", str(self.source), str(mirror), ok=False)
         self.assertEqual(document.read_text(encoding="utf-8"), "updated")
         self.registry.with_suffix(".bak").rename(self.registry)
+        renamed = self.document.rename(self.folder / "新版.md")
+        self.cli("pull", str(self.source), str(mirror))
+        with patch.multiple(reader, ROOT=live / "files", REGISTRY=live / "projects.txt"):
+            self.assertIn("updated", server.projects_page(old)[0])
+            self.assertIn("新版.md", server.projects_page(self.url)[0])
+            self.cli("unregister", renamed.name)
+            self.cli("pull", str(self.source), str(mirror))
+            self.assertEqual(server.projects_page(old)[1], 404)
+            self.assertEqual(server.projects_page(self.url)[1], 404)
+            self.assertEqual(reader.load_registry(), {"项目 A/当层.HTML"})
         self.cli("unregister", ".")
         self.cli("pull", str(self.source), str(mirror))
         self.assertFalse(document.exists())
-        self.assertTrue(self.document.exists())
+        self.assertTrue(renamed.exists())
         self.assertEqual(reader.load_registry(live / "projects.txt"), set())
 
 
